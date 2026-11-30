@@ -1,0 +1,37 @@
+Run 1 (mongodb, batch size 10) vs reference oracle on 1 file(s)...
+records 106 | malformed 10 | batches 11 | Q1 21 rows | Q2 20 rows | Q3 15 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+[INFO] Done. run_id=2, runtime=18.2s, records=106, malformed=10, batches=11, avg batch size=9.6
+Run 2 (hive, batch size 10) vs reference oracle on 1 file(s)...
+records 106 | malformed 10 | batches 11 | Q1 21 rows | Q2 20 rows | Q3 15 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+Run 8 (pig, batch size 10) vs reference oracle on 1 file(s)...
+records 106 | malformed 10 | batches 11 | Q1 21 rows | Q2 20 rows | Q3 15 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+[INFO] Done. run_id=3, runtime=164.9s, records=106, malformed=10, batches=11, avg batch size=9.6
+Run 3 (mapreduce, batch size 10) vs reference oracle on 1 file(s)...
+records 106 | malformed 10 | batches 11 | Q1 21 rows | Q2 20 rows | Q3 15 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+[INFO] Done. run_id=4, runtime=174.3s, records=3461613, malformed=1, batches=70, avg batch size=49451.6
+Run 4 (mongodb, batch size 50000) vs reference oracle on 2 file(s)...
+records 3461613 | malformed 1 | batches 70 | Q1 295 rows | Q2 20 rows | Q3 1369 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+[INFO] Done. run_id=5, runtime=244.5s, records=3461613, malformed=1, batches=70, avg batch size=49451.6
+Run 5 (hive, batch size 50000) vs reference oracle on 2 file(s)...
+records 3461613 | malformed 1 | batches 70 | Q1 295 rows | Q2 20 rows | Q3 1369 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+[INFO] Done. run_id=6, runtime=143.8s, records=3461613, malformed=1, batches=70, avg batch size=49451.6
+Run 6 (pig, batch size 50000) vs reference oracle on 2 file(s)...
+records 3461613 | malformed 1 | batches 70 | Q1 295 rows | Q2 20 rows | Q3 1369 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.
+
+[INFO] Done. run_id=7, runtime=235.0s, records=3461613, malformed=1, batches=70, avg batch size=49451.6
+Run 7 (mapreduce, batch size 50000) vs reference oracle on 2 file(s)...
+records 3461613 | malformed 1 | batches 70 | Q1 295 rows | Q2 20 rows | Q3 1369 rows
+PASS - totals, per-batch counts, Q1, Q2 and Q3 are identical to the reference.

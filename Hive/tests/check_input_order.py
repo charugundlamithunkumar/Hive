@@ -9,7 +9,7 @@ from pathlib import Path
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-dir", type=Path, default=Path.cwd(),
-                        help="directory of the separate shared CLI (default: current directory)")
+                        help="shared CLI directory (default: current directory)")
     args = parser.parse_args(argv)
     project = args.project_dir.resolve()
     if not (project / "orchestrator" / "runner.py").is_file():

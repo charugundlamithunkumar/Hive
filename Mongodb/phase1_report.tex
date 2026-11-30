@@ -1,0 +1,338 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{tabularx}
+\usepackage{float}
+
+\hypersetup{colorlinks=true, linkcolor=black, citecolor=black, urlcolor=blue}
+
+\lstset{
+    basicstyle=\scriptsize\ttfamily,
+    backgroundcolor=\color{gray!10},
+    frame=single, framerule=0.4pt, rulecolor=\color{gray!50},
+    breaklines=true, breakatwhitespace=false,
+    showstringspaces=false, upquote=true,
+    aboveskip=6pt, belowskip=6pt,
+}
+\lstdefinestyle{sql}{language=SQL}
+\lstdefinestyle{bash}{language=bash}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+% ---- Prototype measurements (run_id 2, full data). Edit only these macros.
+\newcommand{\protoMalformed}{1}
+\newcommand{\protoRuntime}{386\,s}
+
+\begin{document}
+
+\title{Multi-Pipeline ETL and Reporting Framework\\for Web Server Log Analytics\\[4pt]
+\large Phase~1 Report\\[2pt]
+\normalsize DAS~839 -- NoSQL Systems $\mid$ End Semester Project}
+
+\author{
+    \IEEEauthorblockN{Devam Milankumar Juthani}\IEEEauthorblockA{BT2024252}
+    \and
+    \IEEEauthorblockN{Charugundla Mithun Kumar}\IEEEauthorblockA{BT2024089}
+    \and
+    \IEEEauthorblockN{Parth Avinash Jade}\IEEEauthorblockA{BT2024034}
+    \and
+    \IEEEauthorblockN{Alwala Abhinav Reddy}\IEEEauthorblockA{BT2024236}
+}
+
+\maketitle
+
+% ============================================================
+\begin{abstract}
+We describe a tool that runs the same ETL and three mandatory queries on the NASA HTTP logs (3,461,613 lines) with one of four backends (MongoDB, MapReduce, Pig or Hive), loads the results into MySQL and reports them with runtime and batch statistics. Phase~1 presents the architecture, the common processing rules, the MySQL schema and a working MongoDB prototype. The prototype's output on the full data matches an independent reference implementation.
+\end{abstract}
+
+% ============================================================
+\section{Dataset}
+\label{sec:dataset}
+
+The input is the NASA HTTP web server log~\cite{nasa_logs}: \texttt{NASA\_access\_log\_Jul95.gz} (1,891,715 lines) and \texttt{NASA\_access\_log\_Aug95.gz} (1,569,898 lines): 3,461,613 lines in Common Log Format. Only these files are used; decompression is the only step outside a pipeline.
+
+\begin{lstlisting}
+199.72.81.55 - - [01/Jul/1995:00:00:01 -0400]
+  "GET /history/apollo/ HTTP/1.0" 200 6245
+\end{lstlisting}
+
+We profiled the files with a read-only script (ISO-8859-1 decoding). Table~\ref{tab:profile} gives the measurements that drive the parsing rules.
+
+\begin{table}[t]
+\centering
+\caption{Measured characteristics of the official logs.}
+\label{tab:profile}
+\small
+\begin{tabular}{@{}L{4.6cm}L{3.5cm}@{}}
+\toprule
+\textbf{Property} & \textbf{Count} \\
+\midrule
+Total lines & 3,461,613 \\
+Malformed lines (final pattern, e.g.\ truncated \texttt{alyssa.p}) & 1 \\
+Rejected by a strict \texttt{METHOD PATH [PROTO]} pattern & 1,833 \\
+\quad of which usable irregular requests & 1,832 \\
+Bytes field \texttt{-} & 33,904 \\
+Lines with non-ASCII bytes & 18 \\
+Requests with 3 / 2 / 1 / $\ge$4 tokens & 3,455,144 / 4,897 / 11 / 1,560 \\
+Rank-20 / rank-21 resource requests & 28,852 / 26,301 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A strict three-token parser would discard about 1,832 usable records and distort Query~1, so the rules below keep them.
+
+% ============================================================
+\section{Architecture}
+\label{sec:architecture}
+
+\begin{itemize}
+    \item \textbf{User interface:} \texttt{main.py -{}-pipeline \{mongodb,mapreduce,pig,hive\} -{}-batch-size B}; an interactive menu appears if \texttt{-{}-pipeline} is omitted.
+    \item \textbf{Orchestrator (Python):} configuration from \texttt{.env}, run id, timer and result loader. It never splits, rewrites or filters the raw files; it hands the raw lines to the backend unchanged.
+    \item \textbf{Backend (exactly one is executed per run):} parses the lines, computes per-batch counts and runs Q1--Q3. Batch ids are attached when the raw lines are ingested, before parsing. Each backend implements the same \texttt{PipelineRunner} interface (Strategy and Factory patterns).
+    \item \textbf{Result store and reporting:} the small results and metadata go to MySQL~\cite{mysql} in one transaction; \texttt{cli\_report.py} reads only from MySQL.
+\end{itemize}
+
+% ============================================================
+\section{Common Processing Rules}
+\label{sec:spec}
+
+These rules apply to all four backends. The record pattern is stored once and rendered for each engine; it is never retyped.
+
+\subsection{Parsing}
+
+A line is a \emph{valid record} if it matches the defined Common Log Format pattern. The pattern captures 11 raw components (host, day, month, year, hour, minute, second, UTC offset, request string, status code and bytes), which are then transformed into the nine structured fields below. The month must be one of Jan--Dec exactly. Character classes are ASCII-only in every engine. Any non-matching line is \emph{malformed}.
+
+\subsection{Extracted Fields}
+
+Each valid record yields the nine fields in Table~\ref{tab:fields}.
+
+\begin{table}[t]
+\centering
+\caption{Structured fields extracted from each valid record.}
+\label{tab:fields}
+\small
+\begin{tabular}{@{}lL{4.3cm}@{}}
+\toprule
+\textbf{Field} & \textbf{Description} \\
+\midrule
+\texttt{host} & client IP address or hostname \\
+\texttt{timestamp} & request time (local, \texttt{YYYY-MM-DD HH:MM:SS}) \\
+\texttt{log\_date} & date derived from the timestamp \\
+\texttt{log\_hour} & hour (0--23) derived from the timestamp \\
+\texttt{http\_method} & request method (NULL if missing) \\
+\texttt{resource\_path} & requested resource (NULL if missing) \\
+\texttt{protocol\_version} & HTTP version (NULL if missing) \\
+\texttt{status\_code} & HTTP response status \\
+\texttt{bytes\_transferred} & bytes sent; \texttt{-} becomes 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cleaning}
+
+\begin{itemize}
+    \item \textbf{Request split:} the request string is split on whitespace into method, path and protocol. A missing part becomes NULL and the record stays valid.
+    \item \textbf{Timestamp:} \texttt{log\_date} and \texttt{log\_hour} use the local time in the log. The offset (always $-$0400) is not applied.
+    \item \textbf{Bytes:} \texttt{-} or any non-numeric value becomes 0.
+    \item \textbf{Status:} kept as the 3-digit number.
+    \item \textbf{Malformed records} are counted per batch and in total, included in \texttt{total\_records}, and excluded from the queries. Nothing else is filtered.
+    \item \textbf{Decoding:} the reference uses ISO-8859-1. Pig, Hive and Hadoop decode UTF-8 with replacement. This was checked once: the query results are identical under both.
+\end{itemize}
+
+\subsection{ETL Workflow}
+
+Every backend follows the same sequence of stages:
+
+\smallskip
+\noindent Raw input $\rightarrow$ assign ordinal and batch metadata ($n$, $\lceil n/B \rceil$) $\rightarrow$ parse $\rightarrow$ validate and clean (bytes, NULL tokens, malformed count) $\rightarrow$ aggregate (Q1, Q2, Q3) $\rightarrow$ MySQL.
+
+\smallskip
+The ordinal and batch number are attached when the raw lines are ingested, before any parsing, so malformed lines are numbered too. In the MongoDB prototype the Python loader does this ingestion and batch bookkeeping; parsing, cleaning and aggregation then run inside MongoDB. The orchestrator only loads the small results and metadata into MySQL.
+
+\subsection{Mandatory Queries}
+
+\begin{itemize}\raggedright
+    \item \textbf{Q1 Daily traffic.} For each \texttt{log\_date} and \texttt{status\_code}: \texttt{request\_count} and \texttt{total\_bytes}; ordered by date and status.
+    \item \textbf{Q2 Top 20 resources.} Records with a NULL path are excluded. For each \texttt{resource\_path}: \texttt{request\_count}, \texttt{total\_bytes} and \texttt{distinct\_host\_count}; ordered by \texttt{request\_count} descending, then path ascending (tie-break); top 20.
+    \item \textbf{Q3 Hourly errors.} For each \texttt{log\_date} and \texttt{log\_hour}: \texttt{error\_request\_count} (status 400--599), \texttt{total\_request\_count}, \texttt{error\_rate} $=$ \texttt{error\_request\_count} $/$ \texttt{total\_request\_count}, and \texttt{distinct\_error\_hosts}; ordered by date and hour.
+\end{itemize}
+
+All three queries run once over all valid records.
+
+% ============================================================
+\section{Batching}
+\label{sec:batching}
+
+The stream is Jul95 followed by Aug95. Each line gets an ordinal $n$ (malformed lines included), and
+\[
+\text{batch\_id}(n) = \lceil n / B \rceil .
+\]
+Each batch has \texttt{record\_count} and \texttt{malformed\_count}. The average batch size is total records divided by the number of non-empty batches. For $B = 50{,}000$: $N = 3{,}461{,}613$ gives 70 batches (69 of 50,000 and one of 11,613), and an average of $49{,}451.6$.
+
+The same batch size $B$ is used for every pipeline in an experiment, so the batch statistics are comparable. Malformed lines are included in the batch counts, and the final batch may be shorter than $B$.
+
+The queries run once over all valid records. Q2 and Q3 need global distinct counts and a global top 20, which cannot be obtained by adding per-batch results. Pig and Hive also cannot read ``lines $N$ to $M$'' of a file. Result rows store \texttt{batch\_id} $=K$, the last batch number. We ask the instructor to confirm that logical batching is acceptable, what \texttt{batch\_id} global results should carry, and whether batches cross the Jul/Aug boundary.
+
+% ============================================================
+\section{Runtime}
+\label{sec:runtime}
+
+\textbf{Start:} when the tool begins reading the input. \textbf{End:} after the results are committed to MySQL. Dataset download, software installation, server start-up and report rendering are excluded. Stage timings are recorded for \texttt{load}, \texttt{parse}, each query, and \texttt{result\_load}. The reporting module displays the runtime of each query and stage, and the overall runtime of the run.
+
+% ============================================================
+\section{MySQL Reporting Schema}
+\label{sec:schema}
+
+MySQL~8 stores six tables (Table~\ref{tab:schema}). Every result row carries pipeline name, run id, batch id and execution time.
+
+\begin{table*}[t]
+\centering
+\caption{Reporting schema. Keys are shown as primary key (PK) and foreign key (FK).}
+\label{tab:schema}
+\small
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Table} & \textbf{Content} & \textbf{PK} & \textbf{FK} \\
+\midrule
+\texttt{pipeline\_runs} & Run id, pipeline name, batch size, total and malformed records, total batches, average batch size, start and finish time, runtime, status & \texttt{run\_id} & --- \\
+\texttt{run\_batches} & Per batch: \texttt{record\_count}, \texttt{malformed\_count} & (\texttt{run\_id}, \texttt{batch\_id}) & \texttt{run\_id} $\rightarrow$ \texttt{pipeline\_runs} \\
+\texttt{stage\_metrics} & Per stage: \texttt{runtime\_seconds}, \texttt{output\_rows} & (\texttt{run\_id}, \texttt{stage\_name}) & \texttt{run\_id} $\rightarrow$ \texttt{pipeline\_runs} \\
+\texttt{q1\_daily\_traffic} & Q1 rows: \texttt{request\_count}, \texttt{total\_bytes} & (\texttt{run\_id}, \texttt{log\_date}, \texttt{status\_code}) & \texttt{run\_id}; (\texttt{run\_id}, \texttt{batch\_id}) $\rightarrow$ \texttt{run\_batches} \\
+\texttt{q2\_top\_resources} & Q2 rows: \texttt{rank\_no}, \texttt{resource\_path}, \texttt{request\_count}, \texttt{total\_bytes}, \texttt{distinct\_host\_count} & (\texttt{run\_id}, \texttt{rank\_no}) & as above \\
+\texttt{q3\_hourly\_errors} & Q3 rows: \texttt{log\_date}, \texttt{log\_hour}, \texttt{error\_request\_count}, \texttt{total\_request\_count}, \texttt{error\_rate}, \texttt{distinct\_error\_hosts} & (\texttt{run\_id}, \texttt{log\_date}, \texttt{log\_hour}) & as above \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+Notes:
+\begin{itemize}
+    \item Each of the three query result tables stores \texttt{pipeline\_name}, \texttt{run\_id}, \texttt{batch\_id} and \texttt{executed\_at} on every row.
+    \item \texttt{batch\_id} in the result tables is the last batch number $K$. It is not part of their keys; \texttt{run\_batches} is the only per-batch table.
+    \item \texttt{stage\_metrics.output\_rows}: input lines for \texttt{load}, batches for \texttt{parse}, result rows for each query, and all result rows together for \texttt{result\_load}.
+    \item The run row and result rows are written in one transaction. Stage timings and the final status are written after the commit. A failed run is recorded with status \texttt{failed} and no result rows.
+    \item Types: counts are \texttt{BIGINT}, \texttt{error\_rate} is \texttt{DOUBLE}, \texttt{resource\_path} is \texttt{VARCHAR(2048)} with binary collation.
+\end{itemize}
+
+% ============================================================
+\section{Common and Backend-Specific Parts}
+\label{sec:common}
+
+Table~\ref{tab:common} lists what the four backends share and where they differ.
+
+\begin{table*}[t]
+\centering
+\caption{What the four backends share and where they differ.}
+\label{tab:common}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Common to all four} & \textbf{Differs per backend} \\
+\midrule
+Record pattern, request split and cleaning rules (Section~\ref{sec:spec}) &
+Applying the pattern: MongoDB~\cite{mongodb} \texttt{\$regexFind}; Pig~\cite{pig} \texttt{REGEX\_EXTRACT\_ALL}; Hive~\cite{hive} \texttt{RegexSerDe}; MapReduce~\cite{hadoop} a Java mapper \\
+Three query definitions and the Q2 tie-break &
+Writing the queries: MongoDB aggregation; Pig operators; HiveQL; MapReduce jobs \\
+Batch contract and per-batch counts (Section~\ref{sec:batching}) &
+Assigning the batch id: MongoDB from the loader's line number; Pig by ranking each file and offsetting Aug; Hive by a window function; MapReduce by a manifest or custom input format \\
+File order Jul95 then Aug95 &
+Enforcing the order: MongoDB by insert order; Pig by loading files separately; Hive by a \texttt{CASE} on the file name; MapReduce by the manifest \\
+Runtime rule and stage list (Section~\ref{sec:runtime}) &
+Where the time goes: job and JVM start-up for the Hadoop family; none for MongoDB \\
+MySQL schema and one shared result loader (Section~\ref{sec:schema}) &
+Only the parsing and query engine differ; the loader and schema are identical \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+% ============================================================
+\section{Equivalence Check}
+\label{sec:equivalence}
+
+An independent pure-Python reference implementation of Sections~\ref{sec:spec} to~\ref{sec:batching} computes the expected output. For each backend, \texttt{scripts/compare\_results.py} checks the three result sets against it: integers exactly, \texttt{error\_rate} within $10^{-9}$, and total, malformed and per-batch counts equal. The check runs on a 106-line edge-case file (ten malformed lines, all request-token variants and ties) and on the full data. Eight unit tests in \texttt{tests/test\_parser.py} check the parsing rules of the reference parser on individual lines; the MongoDB parser is checked by comparing its output with the reference. Reference values for the full data: Q1 has 295 rows (requests sum to 3,461,612); Q2 ranks \texttt{/images/NASA-logosmall.gif} first (208,798 requests) and \texttt{/icons/blank.xbm} twentieth (28,852); Q3 has 1,369 rows (21,247 error requests).
+
+% ============================================================
+\section{Working Prototype: MongoDB}
+\label{sec:prototype}
+
+The MongoDB pipeline is implemented end to end: the CLI, the loader, parsing and all three queries inside MongoDB, the MySQL result load, and the report. Tested environment: Python 3.13, MongoDB 8.3.8, MySQL 8.4.13, pymongo 4.20.0 and PyMySQL 1.2.4 on Windows.
+
+\begin{itemize}
+    \item \textbf{Loader (Python):} streams the raw lines in order into a \texttt{raw} collection as \texttt{\{\_id: n, batch: $\lceil n/B\rceil$, text\}}, inserting $B$ lines at a time.
+    \item \textbf{Parsing (inside MongoDB):} an aggregation applies the pattern with \texttt{\$regexFind}, maps the month with \texttt{\$indexOfArray}, derives the fields with \texttt{\$toInt} and \texttt{\$concat}, and writes a \texttt{parsed} collection with \texttt{\$out}. A \texttt{\$group} on the batch number gives the record and malformed counts.
+    \item \textbf{Queries (inside MongoDB):} Q1 is a single \texttt{\$group}. Q2 and Q3 use two-stage \texttt{\$group} with \texttt{allowDiskUse}, an explicit \texttt{\$sort} with the tie-break, and \texttt{\$divide} for the error rate.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{MongoDB prototype, $B = 50{,}000$, full data (run 2).}
+\label{tab:prototype}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Metric} & \textbf{Reference} & \textbf{Prototype} \\
+\midrule
+Total records & 3,461,613 & 3,461,613 \\
+Malformed records & 1 & \protoMalformed \\
+Total batches & 70 & 70 \\
+Average batch size & 49,451.6 & 49,451.6 \\
+Q1 / Q2 / Q3 rows & 295 / 20 / 1,369 & 295 / 20 / 1,369 \\
+Runtime (one run, not a benchmark) & --- & \protoRuntime \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The prototype output matches the reference row by row on the full data (Table~\ref{tab:prototype}), and it also matches on the edge-case file. The first version of the prototype parsed in Python with a stricter pattern and reported 20,187 malformed lines; the current version reports 1.
+
+\begin{lstlisting}[style=bash,float=t,caption={Sample output of the full MongoDB run.}]
+$ python main.py --pipeline mongodb --batch-size 50000
+[INFO] Pipeline: mongodb | Batch size: 50000
+[INFO] Batch 1: 50000 records ingested
+...
+[INFO] Batch 70: 11613 records ingested
+[INFO] Done. run_id=2, runtime=386.0s, records=3461613,
+       malformed=1, batches=70, avg batch size=49451.6
+\end{lstlisting}
+
+% ============================================================
+\section{Status and Phase 2}
+\label{sec:status}
+
+Only \texttt{mongodb} is selectable today. MapReduce, Pig and Hive are Phase~2: each will be implemented to the same rules, checked with the same comparison, and timed with the same runtime rule. Phase~2 also includes:
+\begin{itemize}
+    \item running each backend on the same input and the same batch size, and measuring runtime with repeated runs;
+    \item an experiment varying the batch size (for example 10,000; 50,000; 100,000 and all records) to see how it affects each backend;
+    \item comparing the backends on correctness, runtime, implementation difficulty and suitability for semi-structured log analytics;
+    \item the compact report, the demonstration video and the repository.
+\end{itemize}
+
+\begin{thebibliography}{6}
+
+\bibitem{nasa_logs}
+Internet Traffic Archive, ``NASA HTTP Web Server Logs,'' \url{https://ita.ee.lbl.gov/html/contrib/NASA-HTTP.html}
+
+\bibitem{mongodb}
+MongoDB, Inc., ``MongoDB Aggregation Framework,'' \url{https://www.mongodb.com/docs/manual/aggregation/}
+
+\bibitem{hadoop}
+Apache Software Foundation, ``Apache Hadoop,'' \url{https://hadoop.apache.org/}
+
+\bibitem{pig}
+Apache Software Foundation, ``Apache Pig,'' \url{https://pig.apache.org/}
+
+\bibitem{hive}
+Apache Software Foundation, ``Apache Hive,'' \url{https://hive.apache.org/}
+
+\bibitem{mysql}
+Oracle Corporation, ``MySQL 8.0 Reference Manual,'' \url{https://dev.mysql.com/doc/refman/8.0/en/}
+
+\end{thebibliography}
+
+\end{document}
